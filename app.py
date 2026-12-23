@@ -1349,6 +1349,31 @@ MAX_FAILED_TRIES = 5
 LOCKOUT_SECONDS = 60
 
 
+def _booking_batches(conn, size=1000):
+    """fix83: read live bookings newest-first in small keyset batches.
+
+    The free Render instance only has 512MB RAM. One big SELECT * ...fetchall()
+    over a large bookings table blew that limit and Render killed the service.
+    LIMIT + "id < last id" keeps memory flat no matter how many rows exist.
+    """
+    last_id = None
+    while True:
+        if last_id is None:
+            batch = conn.execute(
+                "SELECT * FROM bookings WHERE deleted_at IS NULL ORDER BY id DESC LIMIT ?",
+                (size,)).fetchall()
+        else:
+            batch = conn.execute(
+                "SELECT * FROM bookings WHERE deleted_at IS NULL AND id < ? ORDER BY id DESC LIMIT ?",
+                (last_id, size)).fetchall()
+        if not batch:
+            break
+        yield batch
+        if len(batch) < size:
+            break
+        last_id = batch[-1]["id"]
+
+
 @app.route("/admin", methods=["GET", "POST"])
 def admin():
     if request.method == "POST":
@@ -1387,80 +1412,27 @@ def admin():
     view = request.args.get("view", "all")  # all | today | pending | paid | closed
 
     conn = get_db()
-    bookings = conn.execute(
-        "SELECT * FROM bookings WHERE deleted_at IS NULL ORDER BY id DESC").fetchall()
-    food_orders = conn.execute(
-        "SELECT * FROM food_orders WHERE deleted_at IS NULL ORDER BY id DESC").fetchall()
-    # fix42: how many deleted tickets/orders are sitting in History (badge on the History button).
+    # fix83: never pull the whole bookings table into memory. Render's free plan
+    # gives this service 512MB; a big SELECT * ...fetchall() made the instance run
+    # out of memory and get killed (502 on /admin). Batch-read instead, keep only
+    # counters, and show at most the newest MAX_ROWS cards.
     history_count = (
         conn.execute("SELECT COUNT(*) FROM bookings WHERE deleted_at IS NOT NULL").fetchone()[0]
         + conn.execute("SELECT COUNT(*) FROM food_orders WHERE deleted_at IS NOT NULL").fetchone()[0]
     )
-    conn.close()
+    new_orders_count = conn.execute(
+        "SELECT COUNT(*) FROM food_orders WHERE deleted_at IS NULL AND order_status = 'New'"
+    ).fetchone()[0]
 
-    # Count new food orders for the notification badge.
-    new_orders_count = sum(1 for o in food_orders if o["order_status"] == "New")
-
-    # --- Parse food orders so the history shows directly on this page ---
-    parsed_orders = []
-    for o in food_orders:
-        try:
-            items = json.loads(o["items"])
-        except (ValueError, TypeError):
-            items = []
-        parsed_orders.append((o, items))
-
-    # Food order stats
-    o_new = sum(1 for o in food_orders if o["order_status"] == "New")
-    o_prep = sum(1 for o in food_orders if o["order_status"] == "Preparing")
-    o_ready = sum(1 for o in food_orders if o["order_status"] == "Ready")
-    o_delivered = sum(1 for o in food_orders if o["order_status"] == "Delivered")
-    food_revenue = sum(o["total"] for o in food_orders
-                       if o["payment_status"] in ("Confirmed", "Cash on Delivery"))
-    order_stats = {
-        "total": len(food_orders),
-        "new": o_new,
-        "preparing": o_prep,
-        "ready": o_ready,
-        "delivered": o_delivered,
-        "revenue": food_revenue,
-    }
-
-    # --- Compute dashboard stats ---
     today = date.today()
-    total = len(bookings)
-    pending = confirmed = active = upcoming = expired = 0
-    revenue = 0
-    for b in bookings:
-        cls, label = ticket_display(b)
-        if cls == "pending":
-            pending += 1
-        elif cls == "active":
-            active += 1
-            confirmed += 1
-        elif cls == "upcoming":
-            upcoming += 1
-            confirmed += 1
-        elif cls == "expired":
-            expired += 1
-            confirmed += 1
-        # Revenue from paid (Confirmed) bookings.
-        if b["status"] == "Confirmed":
-            try:
-                nights = (date.fromisoformat(b["check_out"]) - date.fromisoformat(b["check_in"])).days
-            except (ValueError, TypeError):
-                nights = 0
-            revenue += booking_total(b)
-
-    # --- Today's arrivals: due to check in today, not yet cancelled ---
     today_str = today.isoformat()
-    arrivals = [b for b in bookings
-                if (b["check_in"] or "") == today_str
-                and (b["status"] or "Pending") not in ("Cancelled", "No-show", "Checked Out")]
-    departing = [b for b in bookings
-                 if (b["check_out"] or "") == today_str
-                 and (b["status"] or "") == "Checked In"]
-    in_house = sum(1 for b in bookings if (b["status"] or "") == "Checked In")
+    total = pending = confirmed = active = upcoming = expired = 0
+    revenue = 0
+    arrivals = []
+    departing = []
+    in_house = 0
+    rows = []
+    MAX_ROWS = 150
 
     # --- Filter rows by search + the selected view tab ---
     def matches_view(b):
@@ -1475,19 +1447,45 @@ def admin():
             return st in ("Checked Out", "Cancelled", "No-show")
         return True
 
-    rows = []
-    for b in bookings:
-        if q and not (
-            q in (b["name"] or "").lower()
-            or q in (b["ticket_id"] or "").lower()
-            or q in (b["phone"] or "").lower()
-            or q in (b["room_no"] or "").lower()
-        ):
-            continue
-        if not matches_view(b):
-            continue
-        cls, label = ticket_display(b)
-        rows.append((b, cls, label))
+    for batch in _booking_batches(conn):
+        for b in batch:
+            total += 1
+            cls, label = ticket_display(b)
+            if cls == "pending":
+                pending += 1
+            elif cls == "active":
+                active += 1
+                confirmed += 1
+            elif cls == "upcoming":
+                upcoming += 1
+                confirmed += 1
+            elif cls == "expired":
+                expired += 1
+                confirmed += 1
+            # Revenue from paid (Confirmed) bookings.
+            if b["status"] == "Confirmed":
+                revenue += booking_total(b)
+            # --- Today's arrivals: due to check in today, not yet cancelled ---
+            st = b["status"] or "Pending"
+            if (b["check_in"] or "") == today_str and st not in ("Cancelled", "No-show", "Checked Out"):
+                arrivals.append(b)
+            if (b["check_out"] or "") == today_str and st == "Checked In":
+                departing.append(b)
+            if st == "Checked In":
+                in_house += 1
+            if len(rows) >= MAX_ROWS:
+                continue
+            if q and not (
+                q in (b["name"] or "").lower()
+                or q in (b["ticket_id"] or "").lower()
+                or q in (b["phone"] or "").lower()
+                or q in (b["room_no"] or "").lower()
+            ):
+                continue
+            if not matches_view(b):
+                continue
+            rows.append((b, cls, label))
+    conn.close()
 
     stats = {
         "total": total,
@@ -1505,6 +1503,7 @@ def admin():
                            view=view, arrivals=arrivals, departing=departing,
                            new_orders_count=new_orders_count,
                            history_count=history_count,
+                           row_limit=MAX_ROWS,
                            today_label=today.strftime("%a %d %b"))
 
 
@@ -1770,10 +1769,11 @@ def admin_history():
         return redirect(url_for("admin"))
 
     conn = get_db()
+    # fix83: newest 300 only, so a big History can never blow the 512MB limit.
     bookings = conn.execute(
-        "SELECT * FROM bookings WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC").fetchall()
+        "SELECT * FROM bookings WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC LIMIT 300").fetchall()
     orders = conn.execute(
-        "SELECT * FROM food_orders WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC").fetchall()
+        "SELECT * FROM food_orders WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC LIMIT 300").fetchall()
     conn.close()
 
     parsed_orders = []
@@ -1786,6 +1786,67 @@ def admin_history():
 
     return render_template("admin_history.html", bookings=bookings, orders=parsed_orders,
                            new_orders_count=0)
+
+
+@app.route("/admin/cleanup", methods=["GET", "POST"])
+def admin_cleanup():
+    """fix83: see and clear junk rows with SQL only (nothing large in Python)."""
+    if not session.get("admin_logged_in"):
+        return redirect(url_for("admin"))
+    from html import escape
+
+    conn = get_db()
+    msg = ""
+    if request.method == "POST":
+        what = request.form.get("wipe", "")
+        if what in ("bookings", "both"):
+            conn.execute("DELETE FROM bookings")
+        if what in ("orders", "both"):
+            conn.execute("DELETE FROM food_orders")
+        if what in ("bookings", "orders", "both"):
+            conn.commit()
+            msg = "Deleted: {}.".format({
+                "bookings": "all bookings", "orders": "all food orders",
+                "both": "all bookings and food orders"}[what])
+
+    b_total = conn.execute("SELECT COUNT(*) FROM bookings").fetchone()[0]
+    b_live = conn.execute("SELECT COUNT(*) FROM bookings WHERE deleted_at IS NULL").fetchone()[0]
+    o_total = conn.execute("SELECT COUNT(*) FROM food_orders").fetchone()[0]
+    recent = conn.execute("SELECT * FROM bookings ORDER BY id DESC LIMIT 10").fetchall()
+    conn.close()
+
+    rows_html = "".join(
+        "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{} &rarr; {}</td><td>{}</td></tr>".format(
+            escape(str(b["ticket_id"] or "")), escape(str(b["name"] or "")),
+            escape(str(b["phone"] or "")), escape(str(b["room_type"] or "")),
+            escape(str(b["check_in"] or "")), escape(str(b["check_out"] or "")),
+            escape(str(b["status"] or "Pending")))
+        for b in recent)
+
+    page = """<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cleanup - Lekki Suites</title>
+<style>body{{font-family:system-ui,sans-serif;background:#f7f5f0;color:#1c1c1c;margin:0;padding:20px;max-width:760px}}
+h1{{font-size:22px}} table{{border-collapse:collapse;width:100%;font-size:13px;background:#fff}}
+th,td{{border:1px solid #ddd;padding:6px;text-align:left}} button{{padding:10px 16px;margin:6px 10px 6px 0;font-size:15px;border-radius:8px;border:1px solid #9b1c1c;background:#9b1c1c;color:#fff}}
+a{{color:#333}} .ok{{background:#e8f5e9;padding:8px;border-radius:6px}}</style></head><body>
+<h1>Database cleanup</h1>
+{msg}
+<p>Bookings in table: <strong>{b_total}</strong> (live: {b_live})<br>Food orders in table: <strong>{o_total}</strong></p>
+<table><tr><th>Ticket</th><th>Name</th><th>Phone</th><th>Room</th><th>Dates</th><th>Status</th></tr>{rows_html}</table>
+<h2>Delete</h2>
+<p>This runs one SQL DELETE and frees the memory the admin page needs.</p>
+<form method="POST" onsubmit="return confirm('Delete ALL bookings? This cannot be undone.');">
+<input type="hidden" name="wipe" value="bookings"><button type="submit">Delete ALL bookings</button></form>
+<form method="POST" onsubmit="return confirm('Delete ALL food orders? This cannot be undone.');">
+<input type="hidden" name="wipe" value="orders"><button type="submit">Delete ALL food orders</button></form>
+<form method="POST" onsubmit="return confirm('Delete ALL bookings AND food orders? This cannot be undone.');">
+<input type="hidden" name="wipe" value="both"><button type="submit">Delete BOTH tables</button></form>
+<p><a href="/admin">&larr; Back to admin</a></p>
+</body></html>""".format(msg=("<p class='ok'>%s</p>" % escape(msg)) if msg else "",
+                         b_total=b_total, b_live=b_live, o_total=o_total,
+                         rows_html=rows_html or "<tr><td colspan='6'>No bookings</td></tr>")
+    return Response(page, mimetype="text/html")
 
 
 @app.route("/admin/booking/<int:booking_id>/update", methods=["POST"])
@@ -1814,30 +1875,51 @@ def admin_bookings_csv():
     if not session.get("admin_logged_in"):
         return redirect(url_for("admin"))
 
-    conn = get_db()
-    bookings = conn.execute("SELECT * FROM bookings ORDER BY id DESC").fetchall()
-    conn.close()
-
-    out = io.StringIO()
-    writer = csv.writer(out)
-    writer.writerow(["Ticket", "Name", "Phone", "Email", "Room Type", "Room No",
-                     "Check-in", "Check-out", "Nights", "Guests", "Status",
-                     "Amount (NGN)", "Booked At", "Notes"])
-    for b in bookings:
-        try:
-            nights = (date.fromisoformat(b["check_out"]) - date.fromisoformat(b["check_in"])).days
-        except (ValueError, TypeError):
-            nights = 0
-        amount = booking_total(b) if b["status"] != "Pending" else 0
-        writer.writerow([
-            b["ticket_id"], b["name"], b["phone"], b["email"], b["room_type"],
-            b["room_no"], b["check_in"], b["check_out"], max(nights, 0), b["guests"],
-            b["status"] or "Pending", amount, b["booked_at"], b["notes"],
-        ])
+    # fix83: stream the CSV in 1000-row batches instead of loading every booking
+    # into memory at once (that was another way /admin-style pages OOM'd).
+    def generate():
+        conn2 = get_db()
+        out = io.StringIO()
+        writer = csv.writer(out)
+        writer.writerow(["Ticket", "Name", "Phone", "Email", "Room Type", "Room No",
+                         "Check-in", "Check-out", "Nights", "Guests", "Status",
+                         "Amount (NGN)", "Booked At", "Notes"])
+        yield out.getvalue()
+        out.seek(0)
+        out.truncate(0)
+        last_id = None
+        while True:
+            if last_id is None:
+                batch = conn2.execute(
+                    "SELECT * FROM bookings ORDER BY id DESC LIMIT 1000").fetchall()
+            else:
+                batch = conn2.execute(
+                    "SELECT * FROM bookings WHERE id < ? ORDER BY id DESC LIMIT 1000",
+                    (last_id,)).fetchall()
+            if not batch:
+                break
+            for b in batch:
+                try:
+                    nights = (date.fromisoformat(b["check_out"]) - date.fromisoformat(b["check_in"])).days
+                except (ValueError, TypeError):
+                    nights = 0
+                amount = booking_total(b) if b["status"] != "Pending" else 0
+                writer.writerow([
+                    b["ticket_id"], b["name"], b["phone"], b["email"], b["room_type"],
+                    b["room_no"], b["check_in"], b["check_out"], max(nights, 0), b["guests"],
+                    b["status"] or "Pending", amount, b["booked_at"], b["notes"],
+                ])
+            last_id = batch[-1]["id"]
+            yield out.getvalue()
+            out.seek(0)
+            out.truncate(0)
+            if len(batch) < 1000:
+                break
+        conn2.close()
 
     stamp = datetime.now().strftime("%Y-%m-%d-%H%M")
     return Response(
-        out.getvalue(),
+        generate(),
         mimetype="text/csv",
         headers={"Content-Disposition": "attachment; filename=lekkisuites-bookings-{}.csv".format(stamp)},
     )

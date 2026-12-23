@@ -213,6 +213,7 @@
                     </article>
                     {% endfor %}
                 </div>
+                {% if row_limit %}<p class="section-sub">Showing the newest {{ row_limit }} bookings.</p>{% endif %}
             {% else %}
                 {% if q %}
                     <p class="section-sub">No bookings match "{{ q }}". <a href="{{ url_for('admin', view=view) }}">Clear search</a></p>
