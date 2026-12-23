@@ -60,8 +60,10 @@ class _PGConnection:
         import psycopg2
         import psycopg2.extras
 
+        # fix82: never let a stalled Postgres hang the whole request.
         self._conn = psycopg2.connect(
-            _clean_url(url), cursor_factory=psycopg2.extras.RealDictCursor
+            _clean_url(url), cursor_factory=psycopg2.extras.RealDictCursor,
+            connect_timeout=10, keepalives=1, keepalives_idle=30, keepalives_interval=10,
         )
 
     # --- SQL translation: SQLite habits -> Postgres ---
