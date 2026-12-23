@@ -1424,68 +1424,78 @@ def admin():
         "SELECT COUNT(*) FROM food_orders WHERE deleted_at IS NULL AND order_status = 'New'"
     ).fetchone()[0]
 
+    # fix84: the bot stuffed 43,000+ junk bookings into the table, so even a
+    # batched Python loop took 30-60s on every /admin open. All counters are now
+    # one-line SQL aggregates and the screen only reads what it displays.
     today = date.today()
     today_str = today.isoformat()
-    total = pending = confirmed = active = upcoming = expired = 0
-    revenue = 0
-    arrivals = []
-    departing = []
-    in_house = 0
-    rows = []
     MAX_ROWS = 150
 
-    # --- Filter rows by search + the selected view tab ---
-    def matches_view(b):
-        st = b["status"] or "Pending"
-        if view == "today":
-            return (b["check_in"] or "") == today_str or st == "Checked In"
-        if view == "pending":
-            return st == "Pending"
-        if view == "paid":
-            return st in ("Confirmed", "Checked In")
-        if view == "closed":
-            return st in ("Checked Out", "Cancelled", "No-show")
-        return True
+    def _count(sql, params=()):
+        return conn.execute(sql, params).fetchone()[0]
 
-    for batch in _booking_batches(conn):
-        for b in batch:
-            total += 1
-            cls, label = ticket_display(b)
-            if cls == "pending":
-                pending += 1
-            elif cls == "active":
-                active += 1
-                confirmed += 1
-            elif cls == "upcoming":
-                upcoming += 1
-                confirmed += 1
-            elif cls == "expired":
-                expired += 1
-                confirmed += 1
-            # Revenue from paid (Confirmed) bookings.
-            if b["status"] == "Confirmed":
-                revenue += booking_total(b)
-            # --- Today's arrivals: due to check in today, not yet cancelled ---
-            st = b["status"] or "Pending"
-            if (b["check_in"] or "") == today_str and st not in ("Cancelled", "No-show", "Checked Out"):
-                arrivals.append(b)
-            if (b["check_out"] or "") == today_str and st == "Checked In":
-                departing.append(b)
-            if st == "Checked In":
-                in_house += 1
-            if len(rows) >= MAX_ROWS:
-                continue
-            if q and not (
-                q in (b["name"] or "").lower()
-                or q in (b["ticket_id"] or "").lower()
-                or q in (b["phone"] or "").lower()
-                or q in (b["room_no"] or "").lower()
-            ):
-                continue
-            if not matches_view(b):
-                continue
-            rows.append((b, cls, label))
+    total = _count("SELECT COUNT(*) FROM bookings WHERE deleted_at IS NULL")
+    in_house = _count("SELECT COUNT(*) FROM bookings WHERE deleted_at IS NULL AND status = 'Checked In'")
+    pending = _count(
+        "SELECT COUNT(*) FROM bookings WHERE deleted_at IS NULL AND "
+        "(status IS NULL OR status NOT IN ('Confirmed','Checked In','Cancelled','No-show','Checked Out'))")
+    upcoming = _count(
+        "SELECT COUNT(*) FROM bookings WHERE deleted_at IS NULL AND status = 'Confirmed' AND check_in > ?",
+        (today_str,))
+    expired = _count(
+        "SELECT COUNT(*) FROM bookings WHERE deleted_at IS NULL AND status = 'Confirmed' AND check_out < ?",
+        (today_str,))
+    active = _count(
+        "SELECT COUNT(*) FROM bookings WHERE deleted_at IS NULL AND status = 'Confirmed' "
+        "AND check_in <= ? AND check_out >= ?", (today_str, today_str)) + in_house
+    confirmed = active + upcoming + expired
+
+    # Revenue from paid (Confirmed) bookings: stored total_amount, with the old
+    # rows that have none worked out the old way (usually only a handful).
+    revenue = int(_count(
+        "SELECT COALESCE(SUM(COALESCE(total_amount, 0)), 0) FROM bookings "
+        "WHERE deleted_at IS NULL AND status = 'Confirmed'") or 0)
+    no_amount = conn.execute(
+        "SELECT * FROM bookings WHERE deleted_at IS NULL AND status = 'Confirmed' "
+        "AND (total_amount IS NULL OR total_amount = 0) ORDER BY id DESC LIMIT 200").fetchall()
+    for b in no_amount:
+        revenue += booking_total(b)
+
+    arrivals = conn.execute(
+        "SELECT * FROM bookings WHERE deleted_at IS NULL AND check_in = ? "
+        "AND (status IS NULL OR status NOT IN ('Cancelled','No-show','Checked Out')) "
+        "ORDER BY id DESC LIMIT 100", (today_str,)).fetchall()
+    departing = conn.execute(
+        "SELECT * FROM bookings WHERE deleted_at IS NULL AND check_out = ? AND status = 'Checked In' "
+        "ORDER BY id DESC LIMIT 100", (today_str,)).fetchall()
+
+    # --- Filter rows by search + the selected view tab (all in SQL, LIMIT only) ---
+    where = ["deleted_at IS NULL"]
+    params = []
+    if q:
+        like = "%" + q + "%"
+        where.append("(LOWER(COALESCE(name, '')) LIKE ? OR LOWER(COALESCE(ticket_id, '')) LIKE ? "
+                     "OR LOWER(COALESCE(phone, '')) LIKE ? OR LOWER(COALESCE(room_no, '')) LIKE ?)")
+        params.extend([like, like, like, like])
+    if view == "today":
+        where.append("(check_in = ? OR status = 'Checked In')")
+        params.append(today_str)
+    elif view == "pending":
+        where.append("(status IS NULL OR status = 'Pending')")
+    elif view == "paid":
+        where.append("status IN ('Confirmed', 'Checked In')")
+    elif view == "closed":
+        where.append("status IN ('Checked Out', 'Cancelled', 'No-show')")
+
+    fetched = conn.execute(
+        "SELECT * FROM bookings WHERE " + " AND ".join(where) +
+        " ORDER BY id DESC LIMIT ?", tuple(params + [MAX_ROWS])).fetchall()
     conn.close()
+
+    rows = []
+    for b in fetched:
+        cls, label = ticket_display(b)
+        rows.append((b, cls, label))
 
     stats = {
         "total": total,
