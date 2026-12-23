@@ -12,7 +12,7 @@ import secrets
 import smtplib
 import time
 from email.message import EmailMessage
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from flask import (Flask, render_template, request, redirect, url_for, session, flash,
                    Response, send_from_directory, make_response, jsonify)
 
@@ -768,6 +768,28 @@ def book():
         guests = request.form.get("guests", "1").strip()
         special = request.form.get("requests", "").strip()
 
+        # fix85: stop the spam bot that stuffed 43,000+ junk bookings in here.
+        # 1) honeypot: real guests never see or fill the "website" field; bots do.
+        if (request.form.get("website") or "").strip():
+            return redirect(url_for("home"))
+
+        name = name[:80]
+        special = special[:500]
+        phone = phone[:25]
+
+        # 2) links / HTML have no business in a name or request, and the phone
+        #    number must actually look like a phone number.
+        _bad_bits = ("http://", "https://", "www.", "<a ", "</a", "<div", "</div",
+                     "<span", "<script", "href=", "onclick", "<iframe", "<style", "<img",
+                     "javascript:", ".com/", ".net/", ".org/", ".xyz", ".top/", ".ru/")
+        _typed = (name + " " + special).lower()
+        if any(bit in _typed for bit in _bad_bits):
+            return redirect(url_for("home"))
+        _digits = "".join(ch for ch in phone if ch.isdigit())
+        if len(_digits) < 7 or len(_digits) > 15:
+            flash("Please enter a real phone number so the hotel can reach you.", "error")
+            return render_template("book.html", form=request.form, preselect="")
+
         # Make sure the important fields are filled.
         if not name or not phone or not room_type or not check_in or not check_out:
             flash("Please fill in your name, phone, room type and dates.", "error")
@@ -782,6 +804,16 @@ def book():
         # fix57: refuse the booking when every room of that type is already
         # taken for those dates, instead of quietly overbooking the hotel.
         conn = get_db()
+        # fix85: the same phone number cannot send more than 3 requests an hour.
+        _hour_ago = (datetime.now() - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M")
+        _recent = conn.execute(
+            "SELECT COUNT(*) FROM bookings WHERE phone = ? AND booked_at >= ?",
+            (phone, _hour_ago)).fetchone()[0]
+        if _recent >= 3:
+            conn.close()
+            flash("You already sent a booking request from this number in the last hour. "
+                  "Please call or WhatsApp us to add another.", "error")
+            return render_template("book.html", form=request.form, preselect="")
         # fix66: pick the actual room now, at the moment of booking. That is what
         # holds it - the next guest cannot be given the same room for the same
         # dates, whether they book online or walk in.
